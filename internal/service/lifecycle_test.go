@@ -21,16 +21,17 @@ type synchronizedTaskStore struct {
 }
 
 var (
-	errRequesterCreditWrite = errors.New("credit store write failed for requester: durable log unavailable")
-	errHelperCreditWrite    = errors.New("credit store write failed for helper: durable log unavailable")
-	errPostStatusWrite      = errors.New("post store write failed during mark complete: disk sync unavailable")
-	errReviewCreditWrite    = errors.New("credit store write failed for reviewed user: ledger unavailable")
-	errReportCreditWrite    = errors.New("credit store write failed for reported user: penalty ledger unavailable")
-	errCancelPostWrite      = errors.New("post store write failed during task cancellation: storage unavailable")
-	errCancelAppWrite       = errors.New("application store write failed during post cancellation: storage unavailable")
-	errCancelCreditWrite    = errors.New("credit store write failed during task cancellation: ledger unavailable")
-	errSecondCancelAppWrite = errors.New("second application write failed during post cancellation: storage unavailable")
+	errRequesterCreditWrite  = errors.New("credit store write failed for requester: durable log unavailable")
+	errHelperCreditWrite     = errors.New("credit store write failed for helper: durable log unavailable")
+	errPostStatusWrite       = errors.New("post store write failed during mark complete: disk sync unavailable")
+	errReviewCreditWrite     = errors.New("credit store write failed for reviewed user: ledger unavailable")
+	errReportCreditWrite     = errors.New("credit store write failed for reported user: penalty ledger unavailable")
+	errCancelPostWrite       = errors.New("post store write failed during task cancellation: storage unavailable")
+	errCancelAppWrite        = errors.New("application store write failed during post cancellation: storage unavailable")
+	errCancelCreditWrite     = errors.New("credit store write failed during task cancellation: ledger unavailable")
+	errSecondCancelAppWrite  = errors.New("second application write failed during post cancellation: storage unavailable")
 	errReportPostCreditWrite = errors.New("credit store write failed for reported post author: penalty ledger unavailable")
+	errHelperCountWrite      = errors.New("user counter write failed after task completion: profile store unavailable")
 )
 
 type failPostUpdateStore struct{ store.Store }
@@ -126,6 +127,28 @@ func (s *failSecondCreditStore) ApplyCredit(ctx context.Context, userID string, 
 		return model.User{}, model.CreditLog{}, errRequesterCreditWrite
 	}
 	return s.Store.ApplyCredit(ctx, userID, delta, reason, relatedID, note)
+}
+
+// failHelperCountStore 让帮助方履约次数写入失败：在 ConfirmComplete 的 bumpCounts
+// 阶段，帮助方的 UpdateUser（HelpCount++）会失败。信用分已先落账，次数尚未更新，
+// 用于验证完成结果与双方履约次数保持一致，任一步失败都应返回原始错误并允许安全重试。
+type failHelperCountStore struct {
+	store.Store
+	mu    sync.Mutex
+	calls int
+}
+
+func (s *failHelperCountStore) UpdateUser(ctx context.Context, u model.User) (model.User, error) {
+	s.mu.Lock()
+	s.calls++
+	call := s.calls
+	s.mu.Unlock()
+	// bumpCounts 先写帮助方 HelpCount++（第一次 UpdateUser），让它失败；
+	// 其后若进入 undoAll 的回滚冲销，也要让冲销成功，否则会污染基线。
+	if call == 1 {
+		return model.User{}, errHelperCountWrite
+	}
+	return s.Store.UpdateUser(ctx, u)
 }
 
 func newSynchronizedTaskStore(base store.Store) *synchronizedTaskStore {
@@ -503,6 +526,72 @@ func TestConfirmCompleteHelperCreditFailureKeepsWorkflowRetryable(t *testing.T) 
 	bobAfter, _ := mem.GetUserByID(ctx, bob.ID)
 	if storedTask.Status != model.TaskPendingConfirm || storedPost.Status != model.PostPendingConfirm || aliceAfter.CreditScore != aliceBefore.CreditScore || bobAfter.CreditScore != bobBefore.CreditScore {
 		t.Fatalf("helper-credit failure left partial state: task=%s post=%s requester_credit=%d->%d helper_credit=%d->%d error=%v", storedTask.Status, storedPost.Status, aliceBefore.CreditScore, aliceAfter.CreditScore, bobBefore.CreditScore, bobAfter.CreditScore, completionErr)
+	}
+}
+
+func TestConfirmCompleteHelperCountFailureKeepsWorkflowRetryable(t *testing.T) {
+	ctx, setupServices, mem := setup(t)
+	alice := mustUser(t, ctx, setupServices, "alice")
+	bob := mustUser(t, ctx, setupServices, "bob")
+	post, err := setupServices.Post.Create(ctx, alice, model.PostInput{
+		Type: model.PostRequest, Category: model.CategoryDelivery, Urgency: model.UrgencyNormal,
+		Title: "help count failure recovery", Content: "retry after count write fails", Publish: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := setupServices.Match.Apply(ctx, bob, post.ID, model.ApplyInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := setupServices.Match.Accept(ctx, alice, app.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = setupServices.Task.ConfirmStart(ctx, alice, task.ID)
+	_, _ = setupServices.Task.ConfirmStart(ctx, bob, task.ID)
+	_, _ = setupServices.Task.MarkComplete(ctx, bob, task.ID)
+
+	aliceBefore, _ := mem.GetUserByID(ctx, alice.ID)
+	bobBefore, _ := mem.GetUserByID(ctx, bob.ID)
+
+	// helper HelpCount write fails: both credit deltas already landed but counts not yet updated,
+	// task/post must not enter completed, credits must be rolled back so the whole thing can retry.
+	failing := &failHelperCountStore{Store: mem}
+	failingServices := service.NewServices(failing, auth.NewPasswordHasher(), auth.NewSessionManager(time.Hour), nil, 10)
+	_, completionErr := failingServices.Task.ConfirmComplete(ctx, alice, task.ID)
+	if !errors.Is(completionErr, errHelperCountWrite) {
+		t.Fatalf("want helper count write failure %q, got %v", errHelperCountWrite, completionErr)
+	}
+
+	storedTask, _ := mem.GetTask(ctx, task.ID)
+	storedPost, _ := mem.GetPost(ctx, post.ID)
+	aliceAfter, _ := mem.GetUserByID(ctx, alice.ID)
+	bobAfter, _ := mem.GetUserByID(ctx, bob.ID)
+	if storedTask.Status != model.TaskPendingConfirm || storedPost.Status != model.PostPendingConfirm ||
+		aliceAfter.CreditScore != aliceBefore.CreditScore || bobAfter.CreditScore != bobBefore.CreditScore ||
+		aliceAfter.RequestCount != aliceBefore.RequestCount || bobAfter.HelpCount != bobBefore.HelpCount {
+		t.Fatalf("helper-count failure left partial state: task=%s post=%s requester_credit=%d->%d helper_credit=%d->%d requester_count=%d->%d helper_count=%d->%d error=%v",
+			storedTask.Status, storedPost.Status,
+			aliceBefore.CreditScore, aliceAfter.CreditScore, bobBefore.CreditScore, bobAfter.CreditScore,
+			aliceBefore.RequestCount, aliceAfter.RequestCount, bobBefore.HelpCount, bobAfter.HelpCount, completionErr)
+	}
+
+	// retry with a healthy store: task/post reach completed, both credits and counts bump once.
+	retry, err := setupServices.Task.ConfirmComplete(ctx, alice, task.ID)
+	if err != nil {
+		t.Fatalf("retry confirm complete failed: %v", err)
+	}
+	if retry.Status != model.TaskCompleted {
+		t.Fatalf("retry want completed, got %s", retry.Status)
+	}
+	bobFinal, _ := setupServices.User.GetByID(ctx, bob.ID)
+	aliceFinal, _ := setupServices.User.GetByID(ctx, alice.ID)
+	if bobFinal.CreditScore != bobBefore.CreditScore+2 || bobFinal.HelpCount != bobBefore.HelpCount+1 {
+		t.Fatalf("retry helper want credit %d count %d, got credit %d count %d", bobBefore.CreditScore+2, bobBefore.HelpCount+1, bobFinal.CreditScore, bobFinal.HelpCount)
+	}
+	if aliceFinal.CreditScore != aliceBefore.CreditScore+1 || aliceFinal.RequestCount != aliceBefore.RequestCount+1 {
+		t.Fatalf("retry requester want credit %d count %d, got credit %d count %d", aliceBefore.CreditScore+1, aliceBefore.RequestCount+1, aliceFinal.CreditScore, aliceFinal.RequestCount)
 	}
 }
 

@@ -107,14 +107,30 @@ func (t *TaskService) ConfirmComplete(ctx context.Context, actor model.User, id 
 		return model.TaskView{}, model.ErrInvalidTaskStatus
 	}
 
-	// 先写入两笔信用分（最易失败的一步），都成功后再提交任务/帖子终态。
-	// 任一步失败时按反序冲销已落账的信用分，使任务维持 pending_confirm，保证可安全重试。
+	// 先写入两笔信用分与双方履约次数（最易失败的几步），都成功后再提交任务/帖子终态。
+	// 任一步失败时按反序冲销已落账的信用分与次数，使任务维持 pending_confirm，保证可安全重试；
+	// 否则任务/帖子已变 completed 终态而次数未更新，再次确认会被状态校验拒绝，无法补记。
 	undoHelper := func() {
 		_, _ = t.credit.Apply(ctx, task.HelperID, -2, model.CreditCompleteHelper, task.ID, "完成帮助（回滚）")
 	}
 	undoBoth := func() {
 		_, _ = t.credit.Apply(ctx, task.RequesterID, -1, model.CreditCompleteRequester, task.ID, "完成求助（回滚）")
 		undoHelper()
+	}
+	// undoCounts 冲销已落账的双方次数（仅在 bumpCounts 全部成功后、终态提交失败时调用）。
+	undoCounts := func() {
+		if r, err := t.store.GetUserByID(ctx, task.RequesterID); err == nil {
+			r.RequestCount--
+			_, _ = t.store.UpdateUser(ctx, r)
+		}
+		if h, err := t.store.GetUserByID(ctx, task.HelperID); err == nil {
+			h.HelpCount--
+			_, _ = t.store.UpdateUser(ctx, h)
+		}
+	}
+	undoAll := func() {
+		undoCounts()
+		undoBoth()
 	}
 
 	if _, err := t.credit.Apply(ctx, task.HelperID, 2, model.CreditCompleteHelper, task.ID, "完成帮助"); err != nil {
@@ -124,23 +140,27 @@ func (t *TaskService) ConfirmComplete(ctx context.Context, actor model.User, id 
 		undoHelper()
 		return model.TaskView{}, err
 	}
+	// bumpCounts 内部会在部分失败时自冲销，因此返回错误时次数未落账，只需冲销信用分。
+	if err := t.bumpCounts(ctx, task); err != nil {
+		undoBoth()
+		return model.TaskView{}, err
+	}
 
 	now := t.clock.Now()
 	task.Status = model.TaskCompleted
 	task.CompleteAt = &now
 	updated, err := t.store.UpdateTask(ctx, task)
 	if err != nil {
-		undoBoth()
+		undoAll()
 		return model.TaskView{}, err
 	}
 	if err := t.syncPostStatus(ctx, updated, model.PostCompleted); err != nil {
-		undoBoth()
+		undoAll()
 		task.Status = model.TaskPendingConfirm
 		task.CompleteAt = nil
 		_, _ = t.store.UpdateTask(ctx, task)
 		return model.TaskView{}, err
 	}
-	t.bumpCounts(ctx, task)
 	t.notify.Push(ctx, task.HelperID, model.NotifyTaskCompleted, "互助已完成", "对方已确认完成，可以评价。", task.ID, "task")
 	t.notify.Push(ctx, task.RequesterID, model.NotifyTaskCompleted, "互助已完成", "可以评价对方。", task.ID, "task")
 	return t.view(ctx, updated)
@@ -249,15 +269,30 @@ func (t *TaskService) syncPostStatus(ctx context.Context, task model.Task, statu
 	return err
 }
 
-func (t *TaskService) bumpCounts(ctx context.Context, task model.Task) {
-	if helper, err := t.store.GetUserByID(ctx, task.HelperID); err == nil {
-		helper.HelpCount++
+// bumpCounts 为双方各加一次履约次数（帮助方 help_count、求助方 request_count），
+// 失败时返回错误并在内部冲销已落账的次数，使调用方只需回滚信用分即可。
+func (t *TaskService) bumpCounts(ctx context.Context, task model.Task) error {
+	helper, err := t.store.GetUserByID(ctx, task.HelperID)
+	if err != nil {
+		return err
+	}
+	helper.HelpCount++
+	if _, err := t.store.UpdateUser(ctx, helper); err != nil {
+		return err
+	}
+	req, err := t.store.GetUserByID(ctx, task.RequesterID)
+	if err != nil {
+		helper.HelpCount--
 		_, _ = t.store.UpdateUser(ctx, helper)
+		return err
 	}
-	if req, err := t.store.GetUserByID(ctx, task.RequesterID); err == nil {
-		req.RequestCount++
-		_, _ = t.store.UpdateUser(ctx, req)
+	req.RequestCount++
+	if _, err := t.store.UpdateUser(ctx, req); err != nil {
+		helper.HelpCount--
+		_, _ = t.store.UpdateUser(ctx, helper)
+		return err
 	}
+	return nil
 }
 
 func (t *TaskService) view(ctx context.Context, task model.Task) (model.TaskView, error) {
